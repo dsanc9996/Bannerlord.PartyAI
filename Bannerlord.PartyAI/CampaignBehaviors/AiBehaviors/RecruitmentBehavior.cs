@@ -3,13 +3,13 @@ using Bannerlord.PartyAI.Domain;
 using Bannerlord.PartyAI.Domain.Models;
 using Bannerlord.PartyAI.Models;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 using TaleWorlds.CampaignSystem;
 using TaleWorlds.CampaignSystem.Party;
 using TaleWorlds.CampaignSystem.Settlements;
 using TaleWorlds.SaveSystem;
+using BannerlordDebug = TaleWorlds.Library.Debug;
 
 namespace Bannerlord.PartyAI.CampaignBehaviors.AiBehaviors;
 
@@ -25,6 +25,7 @@ internal class RecruitmentBehavior : PartyOrderBehaviorBase
     {
         CampaignEvents.DailyTickEvent.AddNonSerializedListener(this, OnDailyTick);
         CampaignEvents.OnTroopRecruitedEvent.AddNonSerializedListener(this, OnTroopRecruited);
+        CampaignEvents.SettlementEntered.AddNonSerializedListener(this, OnSettlementEntered);
         CampaignEvents.AiHourlyTickEvent.AddNonSerializedListener(this, OnAiHourlyTick);
         CampaignEvents.DailyTickPartyEvent.AddNonSerializedListener(this, OnDailyTickParty);
     }
@@ -58,6 +59,44 @@ internal class RecruitmentBehavior : PartyOrderBehaviorBase
         var partyComposition = Recruitment.GetPartyComposition(party.Party, settings);
 
         _recentlyRecruitedFromSettlements.Add(new(settlement, CampaignTime.Now, recruiter.PartyBelongedTo));
+    }
+
+    private void OnSettlementEntered(
+        MobileParty party,
+        Settlement settlement,
+        Hero hero)
+    {
+        if (!IsPartyOrderRelevant(party, out var settings, out var order)
+            || order.Target != settlement)
+        {
+            return;
+        }
+
+        var result = IhmRecruitmentBridge.TryHireTemplateMatch(
+            party,
+            settlement,
+            settings);
+        var leaderName = party.LeaderHero?.Name?.ToString()
+            ?? party.Name?.ToString()
+            ?? "<unknown party>";
+
+        if (result.Success)
+        {
+            BannerlordDebug.Print(
+                $"[PAC-IHM][HIRE] {leaderName} hired {result.Count}x " +
+                $"{result.Troop?.Name} at {settlement.Name} for " +
+                $"{result.Price} gold.");
+        }
+        else
+        {
+            BannerlordDebug.Print(
+                $"[PAC-IHM][HIRE] {leaderName} did not hire at " +
+                $"{settlement.Name}: {result.Reason}.");
+        }
+
+        _recentlyRecruitedFromSettlements.Add(
+            new(settlement, CampaignTime.Now, party));
+        order.Target = null;
     }
 
     private void OnDailyTick()
@@ -103,7 +142,7 @@ internal class RecruitmentBehavior : PartyOrderBehaviorBase
                         ?? party.Name?.ToString()
                         ?? "<unknown party>";
 
-                    Debug.Print(
+                    BannerlordDebug.Print(
                         $"[PAC-IHM] {leaderName} is traveling to " +
                         $"{newTarget.Name} to recruit IHM troop " +
                         $"{match.AdvertisedTroop.Name} " +
@@ -113,7 +152,7 @@ internal class RecruitmentBehavior : PartyOrderBehaviorBase
 
                     if (match.DesiredTemplateTroop.Tier >= 6)
                     {
-                        Debug.Print(
+                        BannerlordDebug.Print(
                             $"[PAC-IHM][T6] {leaderName} is going to " +
                             $"{newTarget.Name} for a route to T6 " +
                             $"{match.DesiredTemplateTroop.Name}; " +
@@ -139,7 +178,7 @@ internal class RecruitmentBehavior : PartyOrderBehaviorBase
                     ?? party.Name?.ToString()
                     ?? "<unknown party>";
 
-                Debug.Print(
+                BannerlordDebug.Print(
                     $"[PAC-IHM] No IHM template match currently advertised " +
                     $"for {leaderName}; falling back to normal PAC recruitment.");
             }
@@ -178,9 +217,11 @@ internal class RecruitmentBehavior : PartyOrderBehaviorBase
 
         var settlementRecentlyVisited = _recentlyRecruitedFromSettlements.Any(l => l.Settlement == currentSettlement && l.Party == party);
         var volunteersAvailable = Recruitment.CollectEligibleVolunteers(party, currentSettlement, settings, partyComposition).Count > 0;
+        var ihmRecruitmentAvailable = IhmRecruitmentBridge.HasTemplateMatch(currentSettlement, settings);
+        var recruitmentAvailable = volunteersAvailable || ihmRecruitmentAvailable;
         var canVisitSettlement = IsSettlementSuitableForVisiting(party, currentSettlement);
 
-        return settlementRecentlyVisited || !volunteersAvailable || !canVisitSettlement;
+        return settlementRecentlyVisited || !recruitmentAvailable || !canVisitSettlement;
     }
 
     private bool IsGoodIhmTargetForRecruiting(
@@ -188,12 +229,17 @@ internal class RecruitmentBehavior : PartyOrderBehaviorBase
         MobileParty party,
         PartyAiEntitySettings settings)
     {
-        if (!settlement.IsVillage && !settlement.IsTown)
+        if (!settlement.IsVillage && !settlement.IsTown && !settlement.IsCastle)
         {
             return false;
         }
 
-        if (!CanVisitSettlement(party, settlement))
+        if (!IsSettlementSuitableForVisiting(party, settlement))
+        {
+            return false;
+        }
+
+        if (settlement.IsCastle && party.MapFaction != settlement.MapFaction)
         {
             return false;
         }
